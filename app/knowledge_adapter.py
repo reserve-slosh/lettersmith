@@ -72,7 +72,7 @@ class KnowledgeAdapter:
         raw = process.extract(
             query,
             choices,
-            scorer=fuzz.WRatio,
+            scorer=fuzz.partial_ratio,
             limit=limit,
         )
         results: list[tuple[KSEntry, int]] = []
