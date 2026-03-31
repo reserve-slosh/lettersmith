@@ -1,13 +1,16 @@
-# Session 1 stub — full implementation in Session 4
-version: "3.9"
-
 services:
   lettersmith:
     build: .
-    ports:
-      - "8080:8080"
-    env_file:
-      - .env
+    env_file: .env
     volumes:
-      - /path/to/fridolin/knowledge_store:/knowledge_store:ro
+      - /opt/fridolin/knowledge_store:/knowledge_store:ro   # read-only KS from fridolin
       - ./output:/output
+      - ./templates:/app/templates:ro
+    ports:
+      - "127.0.0.1:8080:8080"    # Tailscale only — never expose publicly
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/api/templates"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
