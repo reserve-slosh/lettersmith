@@ -22,14 +22,15 @@ Full design rationale is in `docs/design.md`. Read it before making architecture
 
 ---
 
-## Session 2 Scope
+## Session 3 Scope
  
 Build and test:
-1. `app/template_renderer.py` — Jinja2 rendering + tectonic compilation
-2. `templates/din5008_formal.tex.j2` — DIN 5008 letter template
-3. `tests/test_template_renderer.py`
+1. `app/pii_gate.py` — Presidio wrapper (German + English, documents and free text only)
+2. `app/sonnet_client.py` — Sonnet Tool Use: field selection + letter body generation
+3. `tests/test_pii_gate.py`
+4. `tests/test_sonnet_client.py`
  
-Do not implement FastAPI routes, Sonnet client, or PII gate. Those come later.
+Do not implement FastAPI routes or wire up the full pipeline. That is Session 4.
 
 ---
 
@@ -665,21 +666,328 @@ Do not try to parse or validate the LaTeX output syntactically. Test only:
  
 ---
  
-## Commit Plan for Session 2
+## PII Gate (`app/pii_gate.py`)
+ 
+Thin wrapper around Presidio. Identical in purpose to fridolin's `anonymizer.py`,
+but scoped to lettersmith's use case: sanitize the user's free-text intent before
+it reaches the Anthropic API.
+ 
+### What gets anonymized
+- User's free-text intent field (the "what do I want in this letter" textarea)
+- Nothing else — KS values never reach the API at all (they are injected locally)
+ 
+### Interface
+ 
+```python
+from dataclasses import dataclass
+ 
+@dataclass
+class AnonymizationResult:
+    anonymized_text: str
+    entity_count: int          # how many entities were replaced
+    entity_types: list[str]    # e.g. ["PERSON", "PHONE_NUMBER"]
+ 
+ 
+class PIIGate:
+    def __init__(self) -> None:
+        # Load presidio-analyzer + presidio-anonymizer
+        # Load spacy models: de_core_news_lg + en_core_web_lg
+        # Supported languages: ["de", "en"]
+        ...
+ 
+    def anonymize(self, text: str) -> AnonymizationResult:
+        """
+        Detect language (use langdetect or simple heuristic).
+        Run presidio-analyzer for detected language.
+        Replace entities with typed placeholders: <PERSON_1>, <PHONE_NUMBER_1>, etc.
+        Returns AnonymizationResult.
+        Empty string input → returns AnonymizationResult("", 0, [])
+        """
+ 
+    def preview(self, text: str) -> str:
+        """
+        Returns the anonymized text as a human-readable string.
+        Convenience wrapper around anonymize() for the /preview endpoint (Session 4).
+        """
+```
+ 
+### Language detection
+ 
+Use a simple heuristic first (cheap, no extra dependency):
+- If text contains common German words ("ich", "Sie", "mein", "bitte", "mit", "für",
+  "dass", "und", "die", "der", "das") → "de"
+- Otherwise → "en"
+ 
+Do NOT add `langdetect` as a dependency — the heuristic is sufficient for this use case.
+ 
+### Presidio configuration
+ 
+```python
+from presidio_analyzer import AnalyzerEngine
+from presidio_analyzer.nlp_engine import NlpEngineProvider
+from presidio_anonymizer import AnonymizerEngine
+ 
+# Support both German and English
+nlp_configuration = {
+    "nlp_engine_name": "spacy",
+    "models": [
+        {"lang_code": "de", "model_name": "de_core_news_lg"},
+        {"lang_code": "en", "model_name": "en_core_web_lg"},
+    ],
+}
+provider = NlpEngineProvider(nlp_configuration=nlp_configuration)
+nlp_engine = provider.create_engine()
+analyzer = AnalyzerEngine(nlp_engine=nlp_engine, supported_languages=["de", "en"])
+anonymizer = AnonymizerEngine()
+```
+ 
+### PII Gate invariant (critical)
+The same invariant as in fridolin: if a text contains known PII, the anonymized output
+must not contain the original PII values. This must be tested explicitly.
+ 
+---
+ 
+## Sonnet Client (`app/sonnet_client.py`)
+ 
+This is the core of lettersmith. Sonnet receives the user's intent + the key catalog,
+selects which fields it needs via Tool Use, receives the resolved values, then generates
+the letter body and subject line.
+ 
+### Data flow
  
 ```
-"feat: din5008 jinja2 template (scrlttr2, << >> delimiters)"
-"feat: template renderer (jinja2 render + tectonic compile)"
-"test: template renderer, all passing"
-"chore: session 2 complete — X tests passing"
+1. Caller provides: intent (anonymized), catalog (CatalogEntry list)
+2. SonnetClient builds system prompt with catalog (format_for_prompt)
+3. First API call → Sonnet returns tool_use block: get_fields(keys=[...])
+4. SonnetClient resolves keys locally via KnowledgeAdapter.get_field()
+5. Second API call → tool_result → Sonnet generates LetterContent
+6. Return LetterContent to caller
+```
+ 
+### Tool definition
+ 
+```python
+GET_FIELDS_TOOL = {
+    "name": "get_knowledge_fields",
+    "description": (
+        "Request specific field values from the Knowledge Store. "
+        "Use entry_id.field_name format. Only request fields listed as available. "
+        "You will receive the actual values for available fields and null for missing ones."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "keys": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "List of keys in entry_id.field_name format",
+            }
+        },
+        "required": ["keys"],
+    },
+}
+```
+ 
+### Output schema
+ 
+```python
+@dataclass
+class LetterContent:
+    subject: str                   # Betreffzeile
+    body: str                      # Fließtext, ready for template injection
+    requested_keys: list[str]      # keys Sonnet requested via tool call
+    missing_keys: list[str]        # keys that resolved to None
+    recipient_id: str | None       # entry_id Sonnet chose for recipient, if any
+```
+ 
+### Interface
+ 
+```python
+class SonnetClient:
+    def __init__(
+        self,
+        anthropic_client,          # injected — anthropic.AsyncAnthropic or mock
+        knowledge_adapter: KnowledgeAdapter,
+    ) -> None: ...
+ 
+    async def generate_letter(
+        self,
+        intent: str,               # already anonymized by PIIGate
+        catalog: list[CatalogEntry],
+        recipient_entry_id: str | None = None,  # pre-selected recipient, or None
+    ) -> LetterContent:
+        """
+        Full Tool Use loop:
+        1. Build messages + system prompt
+        2. First call → extract tool_use block
+        3. Resolve keys via knowledge_adapter
+        4. Second call with tool_result → extract LetterContent
+        """
+```
+ 
+### System prompt (implement exactly)
+ 
+```python
+SYSTEM_PROMPT = """Du bist ein präziser Briefassistent. Du schreibst formelle deutsche Briefe
+nach DIN 5008.
+ 
+Verfügbare Knowledge Store Einträge:
+{catalog_str}
+ 
+Schlüssel-Format: entry_id.field_name
+Beispiel: sender.name, telekom_mobil.kundennummer
+ 
+Vorgehen:
+1. Rufe get_knowledge_fields auf mit den Schlüsseln, die du für den Brief benötigst.
+2. Schreibe nach Erhalt der Feldwerte den Brief.
+ 
+Für fehlende Felder (null): Formuliere den Brief so, dass das Fehlen der Information
+natürlich wirkt. Beispiel: "Die Vertragsnummer liegt mir derzeit nicht vor."
+ 
+Antworte nach dem Tool Call ausschließlich im folgenden JSON-Format (kein Markdown, kein
+Fließtext darum herum):
+{{
+  "subject": "Betreffzeile",
+  "body": "Vollständiger Brieftext",
+  "recipient_entry_id": "entry_id des Empfängers oder null"
+}}"""
+```
+ 
+### Model
+Use `claude-sonnet-4-6`. Inject the client — never hardcode.
+ 
+### Tool Use loop implementation note
+ 
+The Anthropic SDK's response when Sonnet calls a tool has `stop_reason == "tool_use"`.
+Extract the tool_use block from `response.content`, resolve the keys, then send a
+follow-up message with `role: "user"` containing the `tool_result`.
+ 
+Handle edge cases:
+- Sonnet requests a key that doesn't exist in any entry → resolve to None, include in missing_keys
+- Sonnet skips the tool call entirely (stop_reason != "tool_use") → raise `ToolCallError`
+- Second response is not valid JSON → raise `LetterGenerationError`
+- Any `anthropic.APIError` → re-raise as `LetterGenerationError`
+ 
+```python
+class ToolCallError(Exception):
+    """Raised when Sonnet does not make the expected tool call."""
+ 
+class LetterGenerationError(Exception):
+    """Raised when letter generation fails (bad JSON, API error, etc.)."""
 ```
  
 ---
  
-## What NOT to Do in Session 2
+## Test Requirements
  
-- Do not add tectonic to Dockerfile yet (comes in Session 5)
-- Do not implement FastAPI routes
-- Do not connect KnowledgeAdapter to TemplateRenderer yet
-- Do not add new dependencies beyond: `jinja2`
-  (everything else is stdlib or already installed)
+### `tests/test_pii_gate.py`
+ 
+Load the real spaCy models — these tests run against actual Presidio.
+Mark the class with `@pytest.mark.slow` so they can be skipped in fast runs.
+ 
+```python
+# German PII
+- "Mein Name ist Hans Müller, Telefon 0221-123456" → PERSON + PHONE replaced
+- German IBAN "DE89370400440532013000" → replaced
+- German address "Musterstraße 12, 50667 Köln" → replaced (partial ok — Presidio isn't perfect)
+- Email "hans@example.de" in German text → replaced
+ 
+# English PII
+- "My name is John Smith, call me at +44 20 7946 0958" → PERSON + PHONE replaced
+ 
+# Edge cases
+- Empty string → AnonymizationResult("", 0, [])
+- Text with no PII → anonymized_text == original, entity_count == 0
+- entity_types list contains detected entity type names
+ 
+# PII Gate invariant
+- Text "Mein Name ist Hans Müller" → anonymized output does not contain "Hans Müller"
+- Text "Email: test@example.com" → anonymized output does not contain "test@example.com"
+ 
+# Language detection
+- German text → detected as "de"
+- English text → detected as "en"
+```
+ 
+### `tests/test_sonnet_client.py`
+ 
+Mock the Anthropic client entirely — no real API calls.
+Use `unittest.mock.AsyncMock` or build a minimal fake response factory.
+ 
+```python
+# Full happy path
+- generate_letter() with mocked two-call tool use loop → returns LetterContent
+- requested_keys populated from Sonnet's tool call
+- missing_keys populated for keys that resolved to None in KnowledgeAdapter
+- subject and body extracted from final JSON response
+ 
+# Tool call resolution
+- Sonnet requests "sender.name" → KnowledgeAdapter.get_field("sender", "name") called
+- Sonnet requests "telekom_mobil.email" (null in fixture) → resolves to None, in missing_keys
+- Sonnet requests unknown key "xyz.abc" → resolves to None, in missing_keys
+ 
+# Error handling
+- Sonnet skips tool call (stop_reason="end_turn") → raises ToolCallError
+- Final response is not valid JSON → raises LetterGenerationError
+- anthropic.APIError → raises LetterGenerationError
+- Empty catalog → still makes the API call (Sonnet handles empty catalog)
+ 
+# recipient_entry_id
+- If Sonnet returns "recipient_entry_id": "telekom_mobil" → set in LetterContent
+- If Sonnet returns "recipient_entry_id": null → LetterContent.recipient_id is None
+```
+ 
+**Mock response factory** — implement in conftest.py:
+ 
+```python
+def make_tool_use_response(keys: list[str]):
+    """Returns a mock Anthropic response with stop_reason=tool_use."""
+    ...
+ 
+def make_final_response(subject: str, body: str, recipient_id: str | None = None):
+    """Returns a mock Anthropic response with JSON letter content."""
+    ...
+```
+ 
+---
+ 
+## New dependencies
+ 
+```
+presidio-analyzer
+presidio-anonymizer
+spacy
+# spaCy models (download in Dockerfile later, install now for tests):
+# python -m spacy download de_core_news_lg
+# python -m spacy download en_core_web_lg
+anthropic
+```
+ 
+Run in venv:
+```bash
+pip install presidio-analyzer presidio-anonymizer spacy anthropic
+python -m spacy download de_core_news_lg
+python -m spacy download en_core_web_lg
+```
+ 
+---
+ 
+## Commit Plan for Session 3
+ 
+```
+"feat: pii gate (presidio de/en, language heuristic)"
+"test: pii gate — german/english PII, invariant"
+"feat: sonnet client (tool use loop, letter generation)"
+"test: sonnet client — mocked api, tool resolution, error cases"
+"chore: session 3 complete — X tests passing"
+```
+ 
+---
+ 
+## What NOT to Do in Session 3
+ 
+- Do not wire PIIGate or SonnetClient into any route or handler yet
+- Do not add FastAPI routes
+- Do not touch KnowledgeAdapter or TemplateRenderer
+- Do not make real Anthropic API calls in tests
+ 
