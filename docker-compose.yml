@@ -1,0 +1,13 @@
+# Session 1 stub — full implementation in Session 4
+version: "3.9"
+
+services:
+  lettersmith:
+    build: .
+    ports:
+      - "8080:8080"
+    env_file:
+      - .env
+    volumes:
+      - /path/to/fridolin/knowledge_store:/knowledge_store:ro
+      - ./output:/output
