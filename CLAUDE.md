@@ -22,15 +22,14 @@ Full design rationale is in `docs/design.md`. Read it before making architecture
 
 ---
 
-## Session 1 Scope
-
+## Session 2 Scope
+ 
 Build and test:
-1. Project scaffold (repo structure, settings, .env.example)
-2. `KnowledgeAdapter` — read-only access to fridolin's encrypted KS + tag filtering + fuzzy fallback
-3. `catalog.py` — builds the key catalog sent to Sonnet (IDs + availability, no values)
-
-Do not implement anything outside this scope. No FastAPI routes, no Sonnet client,
-no template renderer. Those come in later sessions.
+1. `app/template_renderer.py` — Jinja2 rendering + tectonic compilation
+2. `templates/din5008_formal.tex.j2` — DIN 5008 letter template
+3. `tests/test_template_renderer.py`
+ 
+Do not implement FastAPI routes, Sonnet client, or PII gate. Those come later.
 
 ---
 
@@ -477,3 +476,210 @@ Self-contained binary, small Docker image, no package manager.
 - Domain naming: <provider>_<category> e.g. telekom_mobil, zahnarzt_koeln
 - Tags are lowercase, no spaces, umlauts allowed
 ```
+
+## DIN 5008 Template (`templates/din5008_formal.tex.j2`)
+ 
+Use the `scrlttr2` document class — the standard for DIN 5008 in LaTeX.
+Jinja2 delimiters: `<<` / `>>` for variables, `<%` / `%>` for blocks.
+This avoids all conflicts with LaTeX `{}` and `%` syntax.
+ 
+Required Jinja2 variables (all strings, may be None — handle gracefully):
+ 
+```
+sender.name          Absender vollständiger Name
+sender.address       Straße, PLZ Ort (may contain newlines → use \\ in LaTeX)
+sender.phone         optional
+sender.email         optional
+ 
+recipient.name       Empfänger Name / Firma
+recipient.address    Straße, PLZ Ort
+ 
+date                 Datum als String, e.g. "31. März 2026"
+                     Default: today if not provided
+ 
+subject              Betreffzeile
+ 
+body                 Fließtext des Briefes (may contain \n — convert to \\ \n in LaTeX)
+ 
+closing              Grußformel, e.g. "Mit freundlichen Grüßen"
+                     Default: "Mit freundlichen Grüßen"
+```
+ 
+Null/None handling in template:
+- `sender.phone` and `sender.email` → only render the line if value is not None
+- `date` → default to today's date (formatted German-style) if not provided
+- `closing` → default to "Mit freundlichen Grüßen" if not provided
+ 
+The template must produce valid LaTeX that compiles without errors when all required
+fields are present.
+ 
+---
+ 
+## TemplateRenderer (`app/template_renderer.py`)
+ 
+```python
+from dataclasses import dataclass
+from pathlib import Path
+ 
+@dataclass
+class RenderContext:
+    # Sender (from Knowledge Store — injected locally, never from API)
+    sender_name: str
+    sender_address: str
+    sender_phone: str | None
+    sender_email: str | None
+ 
+    # Recipient
+    recipient_name: str
+    recipient_address: str
+ 
+    # Letter content (from Sonnet)
+    subject: str
+    body: str
+ 
+    # Optional
+    date: str | None = None        # defaults to today if None
+    closing: str | None = None     # defaults to "Mit freundlichen Grüßen"
+ 
+ 
+class TemplateRenderer:
+    def __init__(self, templates_dir: Path, output_dir: Path) -> None: ...
+ 
+    def render(self, template_name: str, context: RenderContext) -> str:
+        """
+        Load template_name from templates_dir, render with Jinja2.
+        Returns the rendered .tex string.
+        Raises FileNotFoundError if template does not exist.
+        Raises jinja2.TemplateError on render failure.
+        """
+ 
+    def compile(self, tex_source: str, output_stem: str) -> tuple[Path, Path]:
+        """
+        Write tex_source to output_dir/<output_stem>.tex
+        Run tectonic on it.
+        Returns (tex_path, pdf_path).
+        Raises CompilationError if tectonic exits non-zero or times out.
+        Timeout: 30 seconds.
+        output_stem naming: YYYY-MM-DD_<slug> (caller provides this)
+        """
+ 
+    def render_and_compile(
+        self, template_name: str, context: RenderContext, output_stem: str
+    ) -> tuple[str, Path, Path]:
+        """
+        Convenience: render → compile → return (tex_source, tex_path, pdf_path).
+        """
+ 
+ 
+class CompilationError(Exception):
+    """Raised when tectonic exits non-zero or times out."""
+    def __init__(self, message: str, stderr: str = "") -> None: ...
+```
+ 
+### Jinja2 configuration
+ 
+```python
+import jinja2
+ 
+env = jinja2.Environment(
+    loader=jinja2.FileSystemLoader(str(templates_dir)),
+    variable_start_string="<<",
+    variable_end_string=">>",
+    block_start_string="<%",
+    block_end_string="%>",
+    comment_start_string="<#",
+    comment_end_string="#>",
+    autoescape=False,   # LaTeX — never HTML-escape
+    undefined=jinja2.StrictUndefined,  # fail loudly on missing variables
+)
+```
+ 
+### tectonic invocation
+ 
+```python
+import subprocess
+ 
+result = subprocess.run(
+    ["tectonic", "-X", "compile", str(tex_path), "--outdir", str(output_dir)],
+    capture_output=True,
+    text=True,
+    timeout=30,
+)
+if result.returncode != 0:
+    raise CompilationError(f"tectonic failed", stderr=result.stderr)
+```
+ 
+tectonic is assumed to be on PATH. In Docker it will be installed in the Dockerfile.
+In tests, tectonic is mocked — do not require a real tectonic binary for tests to pass.
+ 
+---
+ 
+## Test Requirements (`tests/test_template_renderer.py`)
+ 
+### Setup
+- Use `tmp_path` for both templates_dir and output_dir.
+- Copy `templates/din5008_formal.tex.j2` into tmp templates_dir in the fixture.
+- Mock `subprocess.run` to simulate tectonic — do not require real binary.
+- Provide a `full_context` fixture with all fields populated.
+- Provide a `minimal_context` fixture with only required fields (phone/email None, date None).
+ 
+### Test cases
+ 
+```python
+# Rendering
+- render() with full_context → output contains sender_name
+- render() with full_context → output contains recipient_name
+- render() with full_context → output contains subject
+- render() with full_context → output contains body
+- render() with minimal_context (phone=None) → phone line not in output
+- render() with minimal_context (email=None) → email line not in output
+- render() with date=None → output contains today's year (at minimum)
+- render() with closing=None → output contains "Mit freundlichen Grüßen"
+- render() with nonexistent template → raises FileNotFoundError
+- render() body containing newlines → output is valid (no crash)
+ 
+# Compilation (tectonic mocked)
+- compile() calls subprocess.run with "tectonic" in args
+- compile() passes --outdir correctly
+- compile() returns (tex_path, pdf_path) with correct stems
+- compile() with returncode != 0 → raises CompilationError
+- compile() with CompilationError → stderr is preserved in exception
+- compile() with timeout → raises CompilationError (mock subprocess.TimeoutExpired)
+- tex file written to output_dir before subprocess.run is called
+ 
+# render_and_compile
+- returns (tex_str, tex_path, pdf_path)
+- tex_str matches what render() would return
+ 
+# Output naming
+- output_stem "2026-03-31_kuendigung_telekom" → tex file named accordingly
+- output files land in output_dir, not in templates_dir
+```
+ 
+### Important: do NOT test LaTeX validity
+Do not try to parse or validate the LaTeX output syntactically. Test only:
+- presence of expected strings
+- absence of strings that should be omitted (e.g. phone line when phone=None)
+- correct file paths returned
+- correct exception types raised
+ 
+---
+ 
+## Commit Plan for Session 2
+ 
+```
+"feat: din5008 jinja2 template (scrlttr2, << >> delimiters)"
+"feat: template renderer (jinja2 render + tectonic compile)"
+"test: template renderer, all passing"
+"chore: session 2 complete — X tests passing"
+```
+ 
+---
+ 
+## What NOT to Do in Session 2
+ 
+- Do not add tectonic to Dockerfile yet (comes in Session 5)
+- Do not implement FastAPI routes
+- Do not connect KnowledgeAdapter to TemplateRenderer yet
+- Do not add new dependencies beyond: `jinja2`
+  (everything else is stdlib or already installed)
