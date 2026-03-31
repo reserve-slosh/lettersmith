@@ -22,14 +22,13 @@ Full design rationale is in `docs/design.md`. Read it before making architecture
 
 ---
 
-## Session 4 Scope
+## Session 5 Scope
  
-Build and test:
-1. `app/main.py` — FastAPI app with all routes, dependency injection, lifespan
-2. `static/index.html` — single-page UI
-3. `tests/test_routes.py` — FastAPI TestClient tests
- 
-Do not implement Docker. That is Session 5.
+1. `Dockerfile`
+2. `docker-compose.yml`
+3. `tests/test_integration.py` — end-to-end with real components (no real API calls)
+4. `README.md` — setup instructions
+5. Final tag: `v0.1.0`
  
 ---
 
@@ -1210,3 +1209,212 @@ pip install "fastapi" "uvicorn[standard]" python-multipart
 - Do not add CSS frameworks or JS bundlers
 - Do not add authentication (Tailscale handles this)
  
+ 
+ ## Dockerfile
+ 
+```dockerfile
+FROM python:3.11-slim
+ 
+# tectonic binary
+RUN apt-get update && apt-get install -y curl && \
+    curl -L https://github.com/tectonic-typesetting/tectonic/releases/download/tectonic%400.15.0/tectonic-0.15.0-x86_64-unknown-linux-musl.tar.gz \
+    | tar xz -C /usr/local/bin && \
+    apt-get remove -y curl && apt-get autoclean && rm -rf /var/lib/apt/lists/*
+ 
+WORKDIR /app
+ 
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+ 
+# spaCy models
+RUN python -m spacy download de_core_news_lg && \
+    python -m spacy download en_core_web_lg
+ 
+COPY . .
+ 
+RUN mkdir -p /output
+ 
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]
+```
+ 
+Note: tectonic version pinned — check https://github.com/tectonic-typesetting/tectonic/releases
+for the latest stable release and update if the above URL is outdated.
+Use the `x86_64-unknown-linux-musl` build (static binary, works on Debian/Ubuntu slim).
+ 
+---
+ 
+## requirements.txt
+ 
+Generate from the venv with `pip freeze > requirements.txt` after all sessions.
+Pin all versions. Must include at minimum:
+- fastapi
+- uvicorn[standard]
+- anthropic
+- presidio-analyzer
+- presidio-anonymizer
+- spacy
+- jinja2
+- cryptography
+- rapidfuzz
+- python-multipart
+- pydantic-settings
+ 
+---
+ 
+## docker-compose.yml
+ 
+lettersmith runs as a standalone stack. It bind-mounts fridolin's knowledge_store
+directory read-only.
+ 
+```yaml
+services:
+  lettersmith:
+    build: .
+    env_file: .env
+    volumes:
+      - /opt/fridolin/knowledge_store:/knowledge_store:ro   # read-only KS from fridolin
+      - ./output:/output
+      - ./templates:/app/templates:ro
+    ports:
+      - "127.0.0.1:8080:8080"    # Tailscale only — never expose publicly
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/api/templates"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+```
+ 
+Adjust `/opt/fridolin/knowledge_store` to match the actual path on the T630.
+This path must be documented in README.md.
+ 
+---
+ 
+## Integration Test (`tests/test_integration.py`)
+ 
+End-to-end test through the full stack — real KnowledgeAdapter, real PIIGate,
+real TemplateRenderer. Mock only: Anthropic API (SonnetClient) and tectonic subprocess.
+ 
+Purpose: verify that all components wire together correctly via the FastAPI routes,
+without requiring external services.
+ 
+```python
+# Full pipeline (mocked Sonnet + mocked tectonic)
+- POST /api/generate with valid request
+  → PIIGate runs on intent (real Presidio)
+  → KnowledgeAdapter reads fixture KS (real Fernet decrypt)
+  → SonnetClient.generate_letter called with anonymized intent (mock)
+  → RenderContext built correctly (sender fields from KS)
+  → TemplateRenderer.render called (real Jinja2)
+  → tectonic subprocess mocked → returns success
+  → Response has tex_url, pdf_url, subject
+ 
+- Sender entry ("sender") missing from KS
+  → POST /api/generate still completes (sender fields are None)
+  → No crash, response is valid
+ 
+- LetterGenerationError from SonnetClient
+  → 500 JSON response, not a raw exception
+ 
+# Component wiring
+- KnowledgeAdapter in app.state is the same instance used by SonnetClient
+  (verify they share state / same object)
+ 
+# PII flows through correctly
+- Intent containing a German name → PIIGate strips it → SonnetClient receives
+  anonymized text (assert mock was called with anonymized version, not original)
+```
+ 
+Mark with `@pytest.mark.integration`. Exclude from fast runs: `-m "not integration"`.
+ 
+---
+ 
+## README.md
+ 
+```markdown
+# lettersmith
+ 
+Local web service for generating DIN 5008 letters from a personal Knowledge Store.
+Runs on Docker, accessible via Tailscale.
+ 
+## Prerequisites
+ 
+- Docker + Docker Compose
+- fridolin's knowledge_store directory (shared ENCRYPTION_KEY)
+- Anthropic API key
+ 
+## Setup
+ 
+1. Copy `.env.example` to `.env` and fill in:
+   - `ENCRYPTION_KEY` — same key as fridolin (never generate a new one)
+   - `KNOWLEDGE_STORE_PATH` — set to `/knowledge_store` (mapped via Docker volume)
+   - `ANTHROPIC_API_KEY`
+ 
+2. Adjust the volume path in `docker-compose.yml`:
+   ```yaml
+   - /opt/fridolin/knowledge_store:/knowledge_store:ro
+   ```
+   Replace `/opt/fridolin/knowledge_store` with the actual path on your server.
+ 
+3. Build and start:
+   ```bash
+   docker compose up -d --build
+   ```
+ 
+4. Open in browser (via Tailscale):
+   ```
+   http://<tailscale-ip>:8080
+   ```
+ 
+## Development
+ 
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+python -m spacy download de_core_news_lg
+python -m spacy download en_core_web_lg
+uvicorn app.main:app --reload
+```
+ 
+## Tests
+ 
+```bash
+pytest tests/ -v                          # all tests
+pytest tests/ -m "not slow and not integration"  # fast only
+pytest tests/ -v --cov=app --cov-report=term-missing
+```
+ 
+## Adding templates
+ 
+Drop a `*.tex.j2` file into `templates/`. Use `<< variable >>` for Jinja2 variables.
+Available variables: see `app/template_renderer.py` → `RenderContext`.
+ 
+## Knowledge Store
+ 
+lettersmith reads fridolin's Knowledge Store read-only.
+To add/update contacts, use fridolin's Telegram bot interface.
+The `sender` entry (id: "sender") is used as the letter sender — keep it up to date.
+```
+ 
+---
+ 
+## Commit Plan for Session 5
+ 
+```
+"feat: dockerfile + requirements.txt"
+"feat: docker-compose.yml"
+"test: integration tests (real components, mocked api + tectonic)"
+"docs: readme with setup instructions"
+"chore: session 5 complete — X tests passing"
+git tag v0.1.0
+```
+ 
+---
+ 
+## What NOT to Do in Session 5
+ 
+- Do not make real Anthropic API calls
+- Do not require tectonic to be installed locally for tests
+- Do not change any app/ logic — this session is infrastructure only
+  (exception: fix genuine bugs discovered by integration tests)
+- Do not add new features
