@@ -1,7 +1,16 @@
 import json
+import os
+from pathlib import Path
 
 import pytest
 from cryptography.fernet import Fernet
+
+# Must be set before app.config is imported anywhere — Settings() is called at
+# module level in config.py, which is imported transitively by app.main.
+_ROOT = Path(__file__).resolve().parent.parent
+os.environ.setdefault("ENCRYPTION_KEY", "fake-key-for-tests-only")
+os.environ.setdefault("KNOWLEDGE_STORE_PATH", str(_ROOT / "output"))
+os.environ.setdefault("OUTPUT_DIR", str(_ROOT / "output"))
 
 from app.knowledge_adapter import KnowledgeAdapter
 
