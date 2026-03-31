@@ -22,16 +22,15 @@ Full design rationale is in `docs/design.md`. Read it before making architecture
 
 ---
 
-## Session 3 Scope
+## Session 4 Scope
  
 Build and test:
-1. `app/pii_gate.py` — Presidio wrapper (German + English, documents and free text only)
-2. `app/sonnet_client.py` — Sonnet Tool Use: field selection + letter body generation
-3. `tests/test_pii_gate.py`
-4. `tests/test_sonnet_client.py`
+1. `app/main.py` — FastAPI app with all routes, dependency injection, lifespan
+2. `static/index.html` — single-page UI
+3. `tests/test_routes.py` — FastAPI TestClient tests
  
-Do not implement FastAPI routes or wire up the full pipeline. That is Session 4.
-
+Do not implement Docker. That is Session 5.
+ 
 ---
 
 ## Non-Negotiable Rules
@@ -990,4 +989,224 @@ python -m spacy download en_core_web_lg
 - Do not add FastAPI routes
 - Do not touch KnowledgeAdapter or TemplateRenderer
 - Do not make real Anthropic API calls in tests
+ 
+ ---
+ 
+## FastAPI App (`app/main.py`)
+ 
+### Lifespan: initialise all components once at startup
+ 
+```python
+from contextlib import asynccontextmanager
+from fastapi import FastAPI
+ 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.knowledge_adapter = KnowledgeAdapter(
+        settings.knowledge_store_path, settings.encryption_key
+    )
+    app.state.pii_gate = PIIGate()
+    app.state.sonnet_client = SonnetClient(
+        anthropic_client=anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key),
+        knowledge_adapter=app.state.knowledge_adapter,
+    )
+    app.state.renderer = TemplateRenderer(
+        templates_dir=Path("templates"),
+        output_dir=settings.output_dir,
+    )
+    yield
+ 
+app = FastAPI(title="lettersmith", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory="static"), name="static")
+app.mount("/output", StaticFiles(directory=str(settings.output_dir)), name="output")
+```
+ 
+### Routes
+ 
+#### `GET /`
+Returns `static/index.html`.
+ 
+#### `GET /api/templates`
+Lists available templates. Scan `templates/` for `*.tex.j2`, strip suffix.
+ 
+Response: `["din5008_formal"]`
+ 
+#### `GET /api/entries`
+Returns KS entries for the recipient dropdown.
+Query param: `tags` (optional, comma-separated).
+ 
+Response:
+```json
+[
+  {
+    "id": "telekom_mobil",
+    "domain": "contacts",
+    "tags": ["telekom", "mobilfunk"],
+    "display_name": "Telekom Mobilfunk",
+    "fuzzy_match": false
+  }
+]
+```
+ 
+`display_name` = `entry.fields.get("name") or entry.id`
+ 
+If tags provided but no exact match: run `suggest_entries` and return results with `"fuzzy_match": true`.
+ 
+#### `POST /api/generate`
+Main generation endpoint.
+ 
+Request:
+```python
+class GenerateRequest(BaseModel):
+    intent: str                        # min_length=1
+    template_name: str
+    recipient_id: str | None = None
+    recipient_free: str | None = None  # "Name\nStraße\nPLZ Ort"
+```
+ 
+Validation: both recipient fields None → 422.
+ 
+Pipeline:
+1. Anonymize intent via PIIGate
+2. Build catalog (all entries)
+3. SonnetClient.generate_letter(anonymized_intent, catalog, recipient_id)
+4. Build RenderContext (sender from KS entry "sender", recipient from KS or freetext)
+5. output_stem = `f"{date.today().isoformat()}_{slugify(intent[:40])}"`
+6. TemplateRenderer.render_and_compile(template_name, context, output_stem)
+ 
+Response:
+```python
+class GenerateResponse(BaseModel):
+    tex_url: str
+    pdf_url: str
+    missing_fields: list[str]
+    subject: str
+    pii_entities_found: int
+```
+ 
+#### `GET /api/preview-pii`
+Query param: `text`. Returns `{"anonymized": "..."}`.
+ 
+### Slugify helper (no extra dependency)
+ 
+```python
+import re, unicodedata
+ 
+def slugify(text: str) -> str:
+    text = unicodedata.normalize("NFKD", text)
+    text = text.encode("ascii", "ignore").decode("ascii")
+    text = re.sub(r"[^\w\s-]", "", text).strip().lower()
+    text = re.sub(r"[\s_-]+", "_", text)
+    return text[:60]
+```
+ 
+### Error handling
+ 
+```python
+@app.exception_handler(LetterGenerationError)
+async def letter_error_handler(request, exc):
+    return JSONResponse(status_code=500, content={"error": str(exc)})
+ 
+@app.exception_handler(CompilationError)
+async def compile_error_handler(request, exc):
+    return JSONResponse(status_code=500, content={"error": "LaTeX compilation failed", "detail": exc.stderr})
+```
+ 
+---
+ 
+## Web UI (`static/index.html`)
+ 
+Single HTML file, vanilla JS, no framework, no build step.
+Functional and clean — personal tool, not a product.
+ 
+Layout:
+```
+Template     [din5008_formal ▼]
+ 
+Empfänger
+○ Aus Kontakten   ○ Freitext
+[dropdown or name+address fields]
+ 
+Was soll der Brief sagen?
+[textarea]
+ 
+[PII-Vorschau]  [Brief generieren]
+ 
+──────────────────────────────────
+Betreff: ...
+Fehlende Felder: ... (yellow, if any)
+[.tex herunterladen]  [.pdf öffnen]
+```
+ 
+Behaviour:
+- On load: fetch `/api/templates` + `/api/entries` → populate dropdowns
+- PII-Vorschau: GET `/api/preview-pii?text=...` → show inline
+- Generieren: POST `/api/generate` → show subject + download links
+- Disable button + show spinner while in flight
+- Inline errors, never `alert()`
+ 
+---
+ 
+## Test Requirements (`tests/test_routes.py`)
+ 
+Use FastAPI `TestClient`. Patch lifespan components via `unittest.mock.patch`
+or set `app.state` directly in fixtures before `with TestClient(app) as client`.
+ 
+```python
+# GET /api/templates
+- 200, list contains "din5008_formal"
+ 
+# GET /api/entries
+- 200, entries have id/domain/tags/display_name
+- ?tags=telekom → only matching entries
+- unknown tag → empty list or fuzzy suggestions with fuzzy_match=true
+ 
+# POST /api/generate — happy path
+- 200, response has tex_url, pdf_url, subject, missing_fields, pii_entities_found
+- tex_url and pdf_url start with "/output/"
+ 
+# POST /api/generate — validation
+- recipient_id=None and recipient_free=None → 422
+- empty intent → 422
+- nonexistent template → 422 or 404
+ 
+# POST /api/generate — error propagation
+- LetterGenerationError → 500 JSON
+- CompilationError → 500 JSON with detail field
+ 
+# GET /api/preview-pii
+- PII in text → anonymized output lacks original value
+- empty text → {"anonymized": ""}
+ 
+# GET /
+- 200, HTML response
+```
+ 
+---
+ 
+## New dependencies
+ 
+```bash
+pip install "fastapi" "uvicorn[standard]" python-multipart
+```
+ 
+---
+ 
+## Commit Plan for Session 4
+ 
+```
+"feat: fastapi routes (templates, entries, generate, preview-pii)"
+"feat: web ui (single-page, vanilla js)"
+"test: route tests (testclient, mocked components)"
+"chore: session 4 complete — X tests passing"
+```
+ 
+---
+ 
+## What NOT to Do in Session 4
+ 
+- Do not implement Docker or Dockerfile
+- Do not make real Anthropic API calls in tests
+- Do not add CSS frameworks or JS bundlers
+- Do not add authentication (Tailscale handles this)
  
