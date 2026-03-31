@@ -1,0 +1,35 @@
+\documentclass[
+  paper=A4,
+  fromalign=right,
+  fromrule=afteraddress,
+  fontsize=11pt,
+  parskip=half,
+]{scrlttr2}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[ngerman]{babel}
+\usepackage{lmodern}
+\usepackage{microtype}
+
+\setkomavar{fromname}{<< sender.name >>}
+\setkomavar{fromaddress}{<< sender.address | replace("\n", "\\\\") >>}
+<% if sender.phone %>\setkomavar{fromphone}{<< sender.phone >>}
+<% endif %><% if sender.email %>\setkomavar{fromemail}{<< sender.email >>}
+<% endif %>
+\setkomavar{date}{<< date >>}
+\setkomavar{subject}{<< subject >>}
+
+\begin{document}
+
+\begin{letter}{<< recipient.name >>\\<< recipient.address | replace("\n", "\\\\") >>}
+
+\opening{Sehr geehrte Damen und Herren,}
+
+<< body | replace("\n", "\\\\\n") >>
+
+\closing{<< closing >>}
+
+\end{letter}
+
+\end{document}
